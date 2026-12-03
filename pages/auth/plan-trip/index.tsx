@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { useRouter } from 'next/router';
+import { useQueryClient } from '@tanstack/react-query';
 import { motion, AnimatePresence } from 'motion/react';
 import { StepHeader } from '@/components/auth/plan-trip/Header';
 import { Hero } from '@/components/auth/plan-trip/Hero';
 import type { TripFormData } from '@/types/auth/plan-trip/trip-info';
 import { useToast } from '@/components/ui/Toast/Toast';
+import { queryKeys } from '@/hooks/queries/keys';
 
 // Step Components
 import CombinedTripDetails from '@/components/auth/plan-trip/CombinedTripDetails';
@@ -12,6 +14,7 @@ import TripPreview from '@/components/auth/plan-trip/TripPreview';
 
 export default function PlanTripPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [currentStep, setCurrentStep] = useState(1);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { showToast, ToastComponent } = useToast();
@@ -39,6 +42,11 @@ export default function PlanTripPage() {
       console.log(result);
 
       if (response.ok) {
+        queryClient.invalidateQueries({ queryKey: ['trips'] });
+        queryClient.invalidateQueries({ queryKey: ['active-drivers-locations'] });
+        queryClient.invalidateQueries({ queryKey: ['trucks'] });
+        queryClient.invalidateQueries({ queryKey: ['drivers'] });
+        queryClient.invalidateQueries({ queryKey: queryKeys.fleetStats() });
         showToast("Trip dispatched successfully! Redirecting to live tracking...", "success");
         const dispatchedTripId = result.data?.id;
         setTimeout(() => {
