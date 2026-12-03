@@ -389,14 +389,26 @@ class DemoStore {
       ? providedWaypoints
       : generateInterpolatedWaypoints(origin.lat, origin.long, dest.lat, dest.long, 20);
 
+    // Register active simulation — start en route (~15% along waypoints) like other active trips
+    // so live location, traveled path, and route-plan metrics are immediately visible.
+    const initialSeg = Math.min(
+      Math.max(0, waypoints.length - 2),
+      Math.max(1, Math.floor(waypoints.length * 0.15))
+    );
+    const initialProg = 0.15;
+    const initialTraveledKm = this.computePathDistanceKm(waypoints.slice(0, initialSeg + 1));
+    const startedMs = now.getTime() - Math.max(5 * 60_000, Math.round((initialTraveledKm / 65) * 3_600_000));
+    const startedIso = new Date(startedMs).toISOString();
+
     const newTrip = {
       id: newId,
       status: 'Trip in progress',
       created_at: now.toISOString(),
+      trip_start: [startedIso],
       request_info: {
         requestDate: payload.requestInfo?.requestDate || now.toISOString().split('T')[0],
         requestTime: payload.requestInfo?.requestTime || '12:00',
-        scheduledDeparture: payload.requestInfo?.scheduledDeparture || 'Now',
+        scheduledDeparture: startedIso,
         travelPurpose: payload.requestInfo?.travelPurpose || 'Priority Logistics Delivery',
         requestedBy: payload.requestInfo?.requestedBy || 'Transport Manager',
         notes: payload.requestInfo?.notes || '',
@@ -424,23 +436,22 @@ class DemoStore {
         finalFuelAmount: 22,
         fuelPrice: 62.5,
       },
-      distance_travelled: [0],
+      distance_travelled: [initialTraveledKm],
       estimated_trip_time: payload.estimatedTripTime || ['1h 30m'],
-      actual_trip_time: ['0m'],
+      actual_trip_time: [this.formatDuration(now.getTime() - startedMs)],
       use_toll: payload.useToll ?? true,
     };
 
     // Prepend to trips
     this.trips.unshift(newTrip);
 
-    // Register active simulation
-    const p1 = waypoints[0];
-    const p2 = waypoints[1] || p1;
+    const p1 = waypoints[initialSeg] || waypoints[0];
+    const p2 = waypoints[initialSeg + 1] || p1;
     this.simulations.set(newId, {
       tripId: newId,
       route: waypoints,
-      currentSegmentIndex: 0,
-      segmentProgress: 0.05,
+      currentSegmentIndex: initialSeg,
+      segmentProgress: initialProg,
       speed: 70, // 65-75 km/h
       batteryLevel: 98,
       heading: calculateBearing(p1[0], p1[1], p2[0], p2[1]),
@@ -704,16 +715,51 @@ class DemoStore {
     return parseFloat(total.toFixed(1));
   }
 
+  private formatDuration(ms: number): string {
+    const totalMinutes = Math.max(1, Math.round(ms / 60_000));
+    const h = Math.floor(totalMinutes / 60);
+    const m = totalMinutes % 60;
+    return h > 0 ? `${h}h ${m}m` : `${m}m`;
+  }
+
+  private getLiveTripTiming(trip: any, sim: ActiveSimulation, traveledKm: number) {
+    const endMs = sim.isOnline ? Date.now() : (sim.offlineAt > 0 ? sim.offlineAt : Date.now());
+    const parsedStart = trip.trip_start?.[0]
+      ? new Date(trip.trip_start[0]).getTime()
+      : trip.request_info?.scheduledDeparture
+        ? new Date(trip.request_info.scheduledDeparture).getTime()
+        : NaN;
+    const startMs =
+      !isNaN(parsedStart) && parsedStart < endMs
+        ? parsedStart
+        : endMs - Math.max(5 * 60_000, Math.round((traveledKm / 60) * 3_600_000));
+
+    return {
+      startIso: new Date(startMs).toISOString(),
+      endIso: new Date(endMs).toISOString(),
+      durationText: this.formatDuration(endMs - startMs),
+    };
+  }
+
   public getTripDetail(tripId: string) {
     const trip = this.trips.find((t) => t.id === tripId);
     if (!trip) return null;
 
     const sim = this.simulations.get(tripId);
     let distanceTravelled = trip.distance_travelled || [trip.fuel_requirement?.distance || 100];
+    let tripStart = trip.trip_start || [trip.request_info?.scheduledDeparture || trip.created_at || new Date(Date.now() - 2 * 3_600_000).toISOString()];
+    let tripEnd = trip.trip_end || [trip.created_at || new Date().toISOString()];
+    let actualTripTime = trip.actual_trip_time || ['2h 15m'];
+
     if (sim) {
       this.tick();
       const traveled = this.getTraveledWaypoints(sim);
-      distanceTravelled = [this.computePathDistanceKm(traveled)];
+      const traveledKm = this.computePathDistanceKm(traveled);
+      distanceTravelled = [traveledKm];
+      const timing = this.getLiveTripTiming(trip, sim, traveledKm);
+      tripStart = [timing.startIso];
+      tripEnd = [timing.endIso];
+      actualTripTime = [timing.durationText];
     }
 
     return {
@@ -723,11 +769,11 @@ class DemoStore {
       inventoryItems: trip.inventory_items || [],
       fuelRequirement: trip.fuel_requirement,
       status: trip.status,
-      tripStart: trip.trip_start || ['08:00 AM'],
-      tripEnd: trip.trip_end || ['10:30 AM'],
+      tripStart,
+      tripEnd,
       estDistanceRequired: trip.location_info?.estDistanceRequired || [trip.fuel_requirement?.distance || 100],
       distanceTravelled,
-      actualTripTime: trip.actual_trip_time || ['2h 15m'],
+      actualTripTime,
       estimatedTripTime: trip.estimated_trip_time || ['2h 00m'],
       useToll: trip.use_toll ?? true,
       isFlagged: Boolean(trip.isFlagged) || ((this.driverFlags.get(tripId)?.length ?? 0) > 0),
@@ -870,6 +916,18 @@ class DemoStore {
   public endTrip(tripId: string): boolean {
     const trip = this.trips.find((t) => t.id === tripId);
     if (!trip) return false;
+
+    const sim = this.simulations.get(tripId);
+    if (sim) {
+      const traveled = this.getTraveledWaypoints(sim);
+      const traveledKm = this.computePathDistanceKm(traveled);
+      const timing = this.getLiveTripTiming(trip, sim, traveledKm);
+      trip.distance_travelled = [traveledKm];
+      trip.trip_start = [timing.startIso];
+      trip.trip_end = [timing.endIso];
+      trip.actual_trip_time = [timing.durationText];
+    }
+
     trip.status = 'Completed';
     this.simulations.delete(tripId);
     this.addLog(`[INFO] Trip ${tripId} marked as completed. All cargo unloaded.`, tripId);
