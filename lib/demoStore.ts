@@ -41,6 +41,8 @@ interface ActiveSimulation {
   isGpsOff: boolean;
   /** Timestamp (ms) when GPS was turned off. 0 = GPS active. */
   gpsOffAt: number;
+  /** Whether reaching the destination automatically marks the trip Completed (used for newly planned trips). */
+  autoComplete?: boolean;
 }
 
 // Calculate bearing in degrees from point A to point B
@@ -174,6 +176,7 @@ class DemoStore {
     const now = Date.now();
     const dt = Math.min((now - this.lastTick) / 1000, 10); // seconds passed
     this.lastTick = now;
+    const completedTripIds: string[] = [];
 
     this.simulations.forEach((sim) => {
       const { route } = sim;
@@ -246,6 +249,12 @@ class DemoStore {
         const p1 = route[sim.currentSegmentIndex];
         const p2 = route[sim.currentSegmentIndex + 1];
         if (!p1 || !p2) {
+          if (sim.autoComplete) {
+            sim.currentSegmentIndex = route.length - 1;
+            sim.segmentProgress = 0;
+            completedTripIds.push(sim.tripId);
+            break;
+          }
           // Reached end — reverse direction
           sim.forward = !sim.forward;
           sim.route = [...route].reverse();
@@ -269,6 +278,13 @@ class DemoStore {
           sim.segmentProgress = 0;
 
           if (sim.currentSegmentIndex >= route.length - 1) {
+            if (sim.autoComplete) {
+              sim.currentSegmentIndex = route.length - 1;
+              sim.segmentProgress = 0;
+              remainingKm = 0;
+              completedTripIds.push(sim.tripId);
+              break;
+            }
             // End of route — reverse
             sim.forward = !sim.forward;
             sim.route = [...route].reverse();
@@ -282,6 +298,10 @@ class DemoStore {
       const p1 = route[sim.currentSegmentIndex];
       const p2 = route[sim.currentSegmentIndex + 1] || p1;
       sim.heading = calculateBearing(p1[0], p1[1], p2[0], p2[1]);
+    });
+
+    completedTripIds.forEach((tripId) => {
+      this.endTrip(tripId);
     });
   }
 
@@ -383,21 +403,35 @@ class DemoStore {
       }
     }
 
-    // Use provided road waypoints (e.g. TomTom routing) if available, otherwise interpolate
+    // Use provided road waypoints (e.g. TomTom/OSRM routing) if available, otherwise interpolate.
+    // Always anchor the start/end to the exact origin/destination pins so the driver & route start at the pin.
     const providedWaypoints = payload.locationInfo?.waypoints;
-    const waypoints: [number, number][] = (Array.isArray(providedWaypoints) && providedWaypoints.length > 1)
-      ? providedWaypoints
+    const rawWaypoints: [number, number][] = (Array.isArray(providedWaypoints) && providedWaypoints.length > 1)
+      ? [...providedWaypoints]
       : generateInterpolatedWaypoints(origin.lat, origin.long, dest.lat, dest.long, 20);
 
-    // Register active simulation — start en route (~15% along waypoints) like other active trips
-    // so live location, traveled path, and route-plan metrics are immediately visible.
-    const initialSeg = Math.min(
-      Math.max(0, waypoints.length - 2),
-      Math.max(1, Math.floor(waypoints.length * 0.15))
-    );
-    const initialProg = 0.15;
-    const initialTraveledKm = this.computePathDistanceKm(waypoints.slice(0, initialSeg + 1));
-    const startedMs = now.getTime() - Math.max(5 * 60_000, Math.round((initialTraveledKm / 65) * 3_600_000));
+    const originPt: [number, number] = [origin.lat, origin.long];
+    const destPt: [number, number] = [dest.lat, dest.long];
+    if (haversineDistance(originPt[0], originPt[1], rawWaypoints[0][0], rawWaypoints[0][1]) > 0.01) {
+      rawWaypoints.unshift(originPt);
+    }
+    const lastWp = rawWaypoints[rawWaypoints.length - 1];
+    if (haversineDistance(destPt[0], destPt[1], lastWp[0], lastWp[1]) > 0.01) {
+      rawWaypoints.push(destPt);
+    }
+    const waypoints = rawWaypoints;
+
+    // Start the driver right at the origin pin and advance live along the route
+    const initialSeg = 0;
+    const initialProg = 0.02;
+    const initialTraveledKm = this.computePathDistanceKm([
+      waypoints[0],
+      [
+        parseFloat((waypoints[0][0] + (waypoints[1][0] - waypoints[0][0]) * initialProg).toFixed(5)),
+        parseFloat((waypoints[0][1] + (waypoints[1][1] - waypoints[0][1]) * initialProg).toFixed(5)),
+      ],
+    ]);
+    const startedMs = now.getTime() - 15_000;
     const startedIso = new Date(startedMs).toISOString();
 
     const newTrip = {
@@ -465,6 +499,7 @@ class DemoStore {
       nextOfflineAt: 0,
       isGpsOff: false,
       gpsOffAt: 0,
+      autoComplete: true,
     });
 
     // Add audit log
@@ -904,11 +939,42 @@ class DemoStore {
     ];
   }
 
+  private releaseTripResources(trip: any) {
+    const truckId = trip.location_info?.truckId || trip.location_info?.truck?.truck_id;
+    if (truckId) {
+      const stillInUse = this.trips.some(
+        (t) =>
+          t.id !== trip.id &&
+          t.status === 'Trip in progress' &&
+          (t.location_info?.truckId === truckId || t.location_info?.truck?.truck_id === truckId)
+      );
+      if (!stillInUse) {
+        const truck = this.vehicles.find((v) => v.truck_id === truckId || v.id === truckId);
+        if (truck) truck.status = 'Pending Trip Assignment';
+      }
+    }
+
+    const driverId = trip.location_info?.driverId || trip.location_info?.driver?.id;
+    if (driverId) {
+      const stillInUse = this.trips.some(
+        (t) =>
+          t.id !== trip.id &&
+          t.status === 'Trip in progress' &&
+          (t.location_info?.driverId === driverId || t.location_info?.driver?.id === driverId)
+      );
+      if (!stillInUse) {
+        const driver = this.drivers.find((d) => d.id === driverId || d.username === driverId);
+        if (driver) driver.status = 'Pending Trip Assignment';
+      }
+    }
+  }
+
   public cancelTrip(tripId: string): boolean {
     const trip = this.trips.find((t) => t.id === tripId);
     if (!trip) return false;
     trip.status = 'Cancelled';
     this.simulations.delete(tripId);
+    this.releaseTripResources(trip);
     this.addLog(`[WARN] Trip ${tripId} cancelled by dispatcher.`, tripId);
     return true;
   }
@@ -930,6 +996,7 @@ class DemoStore {
 
     trip.status = 'Completed';
     this.simulations.delete(tripId);
+    this.releaseTripResources(trip);
     this.addLog(`[INFO] Trip ${tripId} marked as completed. All cargo unloaded.`, tripId);
     return true;
   }
